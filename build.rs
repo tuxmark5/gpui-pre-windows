@@ -1,17 +1,64 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
+//! Patched for bear (`patches/gpui-pre-windows`): upstream gated shader compilation on `#[cfg]`s,
+//! which in a build script describe the *host*, so a release build for Windows cross-compiled from
+//! Linux skipped fxc.exe and the library's `include!` of `OUT_DIR/shaders_bytes.rs` failed. Here the
+//! target decides (`CARGO_CFG_*`, as gpui-fast's PR #203 does): a release build for Windows runs fxc
+//! on a Windows host, and on any other copies `prebuilt/shaders_bytes.rs`, compiled in Windows by
+//! `prebuilt/regenerate.sh` — refusing if `src/*.hlsl` changed since. Debug builds compile the
+//! shaders at runtime, as upstream's do.
+
 fn main() {
-    #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
     println!("cargo:rerun-if-changed=build.rs");
-    #[cfg(target_os = "windows")]
-    {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
+
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let release = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
+
+    if windows && release {
+        #[cfg(windows)]
+        shader_compilation::compile_shaders();
+
+        #[cfg(not(windows))]
+        prebuilt::copy_shader_bytes();
     }
 }
 
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
+#[cfg(not(windows))]
+mod prebuilt {
+    use std::{fs, path::Path};
+
+    /// `prebuilt/shaders_bytes.rs` into `OUT_DIR`, if `src/*.hlsl` are still what it was compiled
+    /// from (`prebuilt/source/`).
+    pub fn copy_shader_bytes() {
+        let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let src = Path::new(&crate_dir).join("src");
+        let prebuilt = Path::new(&crate_dir).join("prebuilt");
+
+        for entry in fs::read_dir(&src).expect("src/").flatten() {
+            let path = entry.path();
+
+            if path.extension().is_some_and(|ext| ext == "hlsl") {
+                println!("cargo:rerun-if-changed={}", path.display());
+                let compiled = prebuilt.join("source").join(entry.file_name());
+
+                if fs::read(&path).ok() != fs::read(&compiled).ok() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let rerun = "rerun prebuilt/regenerate.sh";
+                    println!("cargo::error=src/{name} is not what prebuilt/ was compiled from: {rerun}");
+                    return;
+                }
+            }
+        }
+
+        let bytes = prebuilt.join("shaders_bytes.rs");
+        println!("cargo:rerun-if-changed={}", bytes.display());
+
+        let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("shaders_bytes.rs");
+        fs::copy(&bytes, out).expect("failed to copy prebuilt/shaders_bytes.rs");
+    }
+}
+
+#[cfg(windows)]
 mod shader_compilation {
     use std::{
         fs,
@@ -227,6 +274,3 @@ mod shader_compilation {
             .expect("Failed to write Rust binding file");
     }
 }
-
-#[cfg(all(target_os = "windows", not(debug_assertions)))]
-use shader_compilation::compile_shaders;
