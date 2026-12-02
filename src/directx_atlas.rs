@@ -1,11 +1,20 @@
 use etagere::BucketedAtlasAllocator;
+use windows::core::Interface;
 use parking_lot::Mutex;
-use windows::Win32::Graphics::{
-    Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+};
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::{
+        Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
+            ID3D11ShaderResourceView, ID3D11Texture2D,
+        },
+        Dxgi::Common::*,
     },
-    Dxgi::Common::*,
 };
 
 use gpui::{
@@ -13,7 +22,7 @@ use gpui::{
     AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
 
 struct DirectXAtlasTextures {
     device: ID3D11Device,
@@ -21,6 +30,9 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+
+    /// penguin: the next insert is `insert_external`'s.
+    external_next: bool,
 }
 
 struct DirectXAtlasTexture {
@@ -30,6 +42,45 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+
+    /// penguin: made for one external tile, which covers it whole; no other tile is put on it.
+    external: bool,
+}
+
+/// penguin: a tile from [`DirectXAtlas::insert_external`] and the texture it covers whole.
+pub struct ExternalTile {
+    pub tile: AtlasTile,
+    texture: ID3D11Texture2D,
+}
+
+impl ExternalTile {
+    /// The `ID3D11Texture2D`, `B8G8R8A8_UNORM`, as a raw pointer valid while this lives.
+    pub fn texture_ptr(&self) -> *mut std::ffi::c_void { self.texture.as_raw() }
+}
+
+thread_local! {
+    /// penguin: each window's atlas, by the window its renderer was made for: GPUI keeps the atlas
+    /// behind `dyn PlatformAtlas` in a private field of `Window`.
+    static WINDOW_ATLASES: RefCell<Vec<(isize, Weak<DirectXAtlas>)>> = RefCell::default();
+}
+
+/// penguin: the atlas of the window `hwnd` names (`HasWindowHandle` on GPUI's `Window`), made on
+/// this thread.
+pub fn atlas_for_window(hwnd: isize) -> Option<Arc<DirectXAtlas>> {
+    WINDOW_ATLASES.with_borrow_mut(|atlases| {
+        atlases.retain(|(_, atlas)| atlas.strong_count() > 0);
+        let found = atlases.iter().find(|(h, _)| *h == hwnd);
+        found.and_then(|(_, atlas)| atlas.upgrade())
+    })
+}
+
+pub(crate) fn register_window_atlas(hwnd: HWND, atlas: &Arc<DirectXAtlas>) {
+    let hwnd = hwnd.0 as isize;
+
+    WINDOW_ATLASES.with_borrow_mut(|atlases| {
+        atlases.retain(|(h, atlas)| *h != hwnd && atlas.strong_count() > 0);
+        atlases.push((hwnd, Arc::downgrade(atlas)));
+    });
 }
 
 impl DirectXAtlas {
@@ -40,7 +91,34 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            external_next: false,
         })))
+    }
+
+    /// penguin: the `ID3D11Device` the atlas's textures are made on, which GPUI draws with, as a
+    /// raw pointer (what EGL takes) valid while the atlas lives: no `windows` crate version leaks out.
+    pub fn device_ptr(&self) -> *mut std::ffi::c_void { self.0.lock().backend.device.as_raw() }
+
+    /// penguin: a polychrome tile under `key` on a texture of exactly `size` that nothing else
+    /// shares, a render target as well as a shader resource, and never uploaded to: the caller
+    /// draws into it on the GPU, and GPUI draws it as an ordinary sprite (`Window::paint_image` with
+    /// the image `key` names). An existing tile under `key` is returned as it is.
+    pub fn insert_external(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<ExternalTile> {
+        let mut lock = self.0.lock();
+        lock.backend.external_next = true;
+        let tile = lock.get_or_insert_with(key, &mut || Ok(Some((size, Default::default()))));
+        lock.backend.external_next = false;
+
+        // The builder above always gives a size, so the atlas always gives a tile
+        let tile = tile?.ok_or_else(|| anyhow::anyhow!("the atlas gave no tile"))?;
+        let texture = lock.backend.texture(tile.texture_id).filter(|texture| texture.external);
+        let texture = texture.ok_or_else(|| anyhow::anyhow!("the tile under this key is not external"))?;
+
+        Ok(ExternalTile { texture: texture.texture.clone(), tile })
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -95,6 +173,13 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        // penguin: an external tile gets a texture of its own and no upload
+        if self.external_next {
+            let texture = self.push_texture(size, kind, true);
+            let tile = texture.and_then(|texture| texture.allocate(size));
+            return tile.ok_or_else(|| anyhow::anyhow!("failed to allocate"));
+        }
+
         let tile = self
             .allocate(size, kind)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -146,20 +231,23 @@ impl DirectXAtlasTextures {
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.external)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
             }
         }
 
-        let texture = self.push_texture(size, texture_kind)?;
+        let texture = self.push_texture(size, texture_kind, false)?;
         texture.allocate(size)
     }
 
+    /// penguin: `external`, a texture of exactly `min_size`, which can be drawn into.
     fn push_texture(
         &mut self,
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
+        external: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
@@ -171,7 +259,10 @@ impl DirectXAtlasTextures {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = match external {
+            true => min_size.min(&MAX_ATLAS_SIZE),
+            false => min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE),
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -203,7 +294,10 @@ impl DirectXAtlasTextures {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: bind_flag.0 as u32,
+            BindFlags: match external {
+                true => (bind_flag | D3D11_BIND_RENDER_TARGET).0 as u32,
+                false => bind_flag.0 as u32,
+            },
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -240,6 +334,7 @@ impl DirectXAtlasTextures {
             texture,
             view,
             live_atlas_keys: 0,
+            external,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);

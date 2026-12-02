@@ -24,6 +24,9 @@ pub(crate) use clipboard::*;
 pub(crate) use destination_list::*;
 pub(crate) use direct_write::*;
 pub(crate) use directx_atlas::*;
+
+// penguin: the canvas draws into an atlas tile of its own (`insert_external`)
+pub use directx_atlas::{DirectXAtlas, ExternalTile, atlas_for_window};
 pub(crate) use directx_devices::*;
 pub(crate) use directx_renderer::*;
 pub(crate) use dispatcher::*;
